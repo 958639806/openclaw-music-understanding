@@ -1,0 +1,15 @@
+{
+  "id": "music-review",
+  "name": "音乐点评",
+  "description": "提交已绑定到当前 QQ 请求的音乐点评，后台分析后回传原会话。",
+  "version": "1.0.0",
+  "activation": { "onStartup": true },
+  "contracts": { "tools": ["music_review"] },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "skillDir": { "type": "string", "minLength": 1 }
+    }
+  }
+}

@@ -1,0 +1,3 @@
+music-evidence-engine @ https://github.com/ALittleLov/music-evidence-engine/releases/download/v0.1.6/music_evidence_engine-0.1.6-py3-none-any.whl#sha256=02ca95400f3477d49a6dc1b075e66a7643093e3150bc31483b6623b81acf8fca
+imageio-ffmpeg>=0.5,<1
+yt-dlp[default]>=2026.11.23
