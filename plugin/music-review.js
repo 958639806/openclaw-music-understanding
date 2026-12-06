@@ -13,7 +13,7 @@ const receiptKey = route => JSON.stringify([...scopeFields.map(field => route[fi
 const fileLimit = 150 * 1024 * 1024;
 const lifetime = 20 * 60_000;
 const id = value => typeof value === "string" && value.length > 0 && value.length <= 1024 && !/[\s\x00-\x1f]/u.test(value);
-const audioExtension = /\.(?:mp3|aac|flac|wav|m4a|ogg|oga|opus|amr|aiff|wma|wv|mp4|mkv|webm|mov)$/iu;
+const audioExtension = /\.(?:mp3|aac|flac|wav|m4a|ogg|oga|opus|amr|silk|slk|slac|aiff|wma|wv|mp4|mkv|webm|mov)$/iu;
 const linkPattern = /https?:\/\/[^\s<>"'`\u2e80-\u9fff【】《》“”‘’（）。，、！？；：]+/giu;
 const string = maxLength => ({ type: "string", minLength: 1, maxLength });
 
@@ -22,6 +22,7 @@ export const parameters = {
   properties: {
     jobId: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,80}$", description: "只查询已提交的本会话任务号。" },
     question: string(400),
+    usePrevious: { type: "boolean", description: "明确引用同一发送者此前的歌曲时使用。忽略当前口述点评请求的录音附件。" },
     start: { type: "number", minimum: 0, maximum: 86400 },
     end: { type: "number", minimum: 2, maximum: 86400 },
     sources: {
@@ -65,10 +66,9 @@ function inDirectory(file, directory) {
 }
 
 async function stagedAudio(path, api) {
-  const state = api.runtime.state.resolveStateDir();
-  const base = join(state, "media");
+  const state = api.runtime.state?.resolveStateDir?.() ?? join(homedir(), ".openclaw");
   try {
-    const [file, info, media] = await Promise.all([realpath(path), stat(path), realpath(base)]);
+    const [file, media, info] = await Promise.all([realpath(path), realpath(join(state, "media")), stat(path)]);
     const roots = [join(media, "inbound"), join(media, "qqbot", "downloads")];
     if (roots.some(root => inDirectory(file, root)) &&
         info.isFile() && info.size > 0 && info.size <= fileLimit) return file;
@@ -112,14 +112,22 @@ export function createMusicReview(qq, command = workerCommand, readAudio = stage
 
   function receive(event, route) {
     const files = mediaFrom(event, route);
-    const links = [...new Set((String(event.content || "").match(linkPattern) || []).map(normalizedLink).filter(Boolean))];
-    if (files.length || links.length) remember(inbox, receiptKey(route), { route, files, links });
+    // A textless QQ attachment can carry a rendered envelope of earlier messages.
+    const content = String(event.content ?? "");
+    const wrapped = /^(?:\[qqbot(?: [^\]\r\n]*)?\] |\[(?:Quoted message|Merged messages) begins\]\r?\n)/iu.test(content);
+    const links = wrapped ? [] : [...new Set((content.match(linkPattern) || []).map(normalizedLink).filter(Boolean))];
+    if (files.length || links.length) {
+      const prior = inbox.get(receiptKey(route));
+      remember(inbox, receiptKey(route), { route, files: files.length ? files : prior?.files ?? [],
+        links: links.length ? links : prior?.links ?? [] });
+    }
   }
 
-  function collectSources(route, explicit) {
+  function collectSources(route, explicit, previous) {
     const current = inbox.get(receiptKey(route));
     const recent = [...inbox.values()].reverse().filter(item => sameScope(item.route, route) && now() - item.at < lifetime);
-    const selected = current && now() - current.at < lifetime ? [current, ...recent.filter(item => item !== current)] : recent;
+    const prior = recent.filter(item => item !== current && item.route.receivedAt <= route.receivedAt);
+    const selected = !previous && current && now() - current.at < lifetime ? [current, ...prior] : prior;
     if (explicit) return {
       files: [...new Set(selected.flatMap(item => item.files))].slice(0, 3),
       links: [...new Set(selected.flatMap(item => item.links))].slice(0, 12),
@@ -128,15 +136,16 @@ export function createMusicReview(qq, command = workerCommand, readAudio = stage
   }
 
   function bind(event, ctx) {
-    if (String(event.toolName).replace(/^(?:mcp__openclaw__|openclaw__|openclaw_direct__)/u, "") !== name) return;
+    if (String(event.toolName).replace(/^(?:mcp__openclaw__|openclaw__|openclaw_direct__|openclaw)/u, "") !== name) return;
     const r = ctx.requester;
     const runId = ctx.runId || event.runId;
     const callId = event.toolCallId || ctx.toolCallId;
-    const trigger = ctx.trigger ?? r?.trigger;
-    if (!r || r.channel !== "qqbot" || trigger && trigger !== "user" || !id(runId) || !id(callId) || !id(ctx.sessionKey) ||
-        ctx.runId && event.runId && ctx.runId !== event.runId)
+    if (!r || r.channel !== "qqbot" || r.trigger && r.trigger !== "user" || !id(runId) || !id(callId) || !id(ctx.sessionKey) ||
+        ctx.runId && event.runId && ctx.runId !== event.runId ||
+        ctx.toolCallId && event.toolCallId && ctx.toolCallId !== event.toolCallId ||
+        event.sessionKey && event.sessionKey !== ctx.sessionKey)
       return { block: true, blockReason: "当前请求没有可核实的 QQ 回复路线。" };
-    const route = qq.captureRoute({ requester: r, sessionKey: ctx.sessionKey, runId });
+    const route = qq.captureRoute({ ...ctx, runId });
     if (!route) return { block: true, blockReason: "当前请求没有可核实的 QQ 回复路线。" };
     const key = JSON.stringify([ctx.sessionKey, callId]);
     if (bindings.has(key)) return { block: true, blockReason: "这次工具调用已经绑定。" };
@@ -175,6 +184,9 @@ export function createMusicReview(qq, command = workerCommand, readAudio = stage
     const bound = bindings.get(key);
     bindings.delete(key);
     if (!bound || now() - bound.at >= lifetime ||
+        context.runId && context.runId !== bound.route.runId ||
+        context.deliveryContext?.channel && context.deliveryContext.channel !== "qqbot" ||
+        context.deliveryContext?.accountId && context.deliveryContext.accountId !== bound.route.accountId ||
         context.requesterSenderId && context.requesterSenderId !== bound.route.senderId ||
         context.agentAccountId && context.agentAccountId !== bound.route.accountId)
       throw new Error("请在原 QQ 会话提交音乐点评。");
@@ -189,11 +201,12 @@ export function createMusicReview(qq, command = workerCommand, readAudio = stage
       const text = ["queued", "running"].includes(job.state) ? "音乐点评正在后台处理。" : renderJob(job);
       return { content: [{ type: "text", text }], details: { state: job.state, delivery: job.delivery } };
     }
-    const { sources, start, end, question } = params;
-    if (Object.keys(params).some(k => !["sources", "start", "end", "question"].includes(k)) ||
+    const { sources, start, end, question, usePrevious } = params;
+    if (Object.keys(params).some(k => !["sources", "start", "end", "question", "usePrevious"].includes(k)) ||
+        usePrevious !== undefined && typeof usePrevious !== "boolean" ||
         [start, end].some(v => v !== undefined && (!Number.isFinite(v) || v < 0 || v > 86400)) ||
         end !== undefined && end - (start ?? 0) < 2 - 0.0000001) throw new Error("请提供至少 2 秒的有效选段。");
-    const chosen = await select(sources, collectSources(route, sources !== undefined), api);
+    const chosen = await select(sources, collectSources(route, sources !== undefined, usePrevious), api);
     signal?.throwIfAborted();
     context.assertInvocationCurrent?.();
     const dedupe = createHash("sha256").update(receiptKey(route)).digest("hex");
@@ -211,7 +224,7 @@ export function createMusicReview(qq, command = workerCommand, readAudio = stage
     for (const { job_id, route } of list.jobs || []) {
       if (!id(job_id) || !route) continue;
       const job = await command(api, "status", { job_id });
-      if (!job.ok || !job.route || receiptKey(job.route) !== receiptKey(route)) continue;
+      if (!job.ok || !job.route || receiptKey(job.route) !== receiptKey(route) || job.route.to !== route.to) continue;
       const text = renderJob(job);
       let claimed = false;
       let result;
@@ -233,14 +246,20 @@ export function createMusicReview(qq, command = workerCommand, readAudio = stage
     api.on("before_tool_call", bind, { priority: 100 });
     let timer, active;
     function tick() {
-      if (active) return;
-      active = sweep(api).catch(() => api.logger?.warn?.("音乐点评后台回传检查失败")).finally(() => { active = undefined; });
+      if (active || !timer || api.lifecycle?.signal?.aborted) return;
+      const poll = () => sweep(api);
+      active = Promise.resolve().then(() => api.lifecycle?.runInBackgroundContext ?
+        api.lifecycle.runInBackgroundContext(poll) : poll()).catch(() => {
+        api.logger?.warn?.("音乐点评后台回传检查失败");
+      }).finally(() => { active = undefined; });
     }
     api.registerService({ id: "music-review-delivery", start() {
+      if (timer) return;
       timer = setInterval(tick, 2500);
       timer.unref();
     }, async stop() {
       clearInterval(timer);
+      timer = undefined;
       await active;
     } });
   }

@@ -1,10 +1,10 @@
 {
   "name": "openclaw-music-review",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "MIT",
   "private": true,
   "type": "module",
-  "peerDependencies": { "openclaw": ">=2026.12.1" },
+  "peerDependencies": { "openclaw": ">=2026.12.3" },
   "files": ["index.js", "music-review.js", "render.js", "qq-completion.js", "openclaw.plugin.json", "LICENSE"],
   "openclaw": { "extensions": ["./index.js"] }
 }

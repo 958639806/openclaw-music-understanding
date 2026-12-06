@@ -28,7 +28,7 @@ python -m venv .venv
 
 ## 在 OpenClaw 的 QQ 会话使用
 
-将本仓库检出到目标 Agent 的 `<workspace>/skills/music-understanding`，并按上节安装 Python 依赖。插件在 Gateway 宿主上调用 Python，需要 OpenClaw 2026.12.1 或更新版本。
+将本仓库检出到目标 Agent 的 `<workspace>/skills/music-understanding`，并按上节安装 Python 依赖。插件 1.0.1 适配 OpenClaw 2026.12.3，在 Gateway 宿主上调用 Python。安装时批准插件声明的会话读取权限，用于把点评请求绑定到发出请求的 QQ 消息。
 
 ```bash
 python3 scripts/build_plugin.py /tmp/openclaw-music-review.tgz
