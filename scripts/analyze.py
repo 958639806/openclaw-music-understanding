@@ -12,6 +12,7 @@ import sys
 import tempfile
 from pathlib import Path
 from statistics import pstdev
+from struct import pack, unpack
 
 from netease import acquire_netease, is_netease_url
 from web_source import acquire_public
@@ -70,6 +71,61 @@ def _run(command, *, timeout, cwd, purpose):
     return result
 
 
+def _trim_pcm_float_wave(path, frames, covered_frames):
+    """Trim a supported FFmpeg scratch WAV without copying its PCM."""
+    frame_bytes = 8  # two float32 channels
+    with path.open("r+b") as stream:
+        header = stream.read(12)
+        if len(header) != 12:
+            return False
+        riff, size, wave = unpack("<4sI4s", header)
+        end = stream.seek(0, 2)
+        if riff != b"RIFF" or wave != b"WAVE" or end != size + 8:
+            return False
+        stream.seek(12)
+        format_checked = False
+        fact_offset = None
+        for _ in range(16):
+            chunk_offset = stream.tell()
+            header = stream.read(8)
+            if len(header) != 8:
+                return False
+            name, length = unpack("<4sI", header)
+            data_offset = stream.tell()
+            next_chunk = data_offset + length + length % 2
+            if next_chunk > end:
+                return False
+            if name == b"fmt ":
+                if format_checked or length not in (16, 18):
+                    return False
+                format_data = stream.read(length)
+                expected = (3, 2, 22050, 22050 * frame_bytes, frame_bytes, 32)
+                if len(format_data) != length or unpack("<HHIIHH", format_data[:16]) != expected:
+                    return False
+                format_checked = True
+            elif name == b"fact":
+                sample_count = stream.read(4) if length == 4 else b""
+                if fact_offset is not None or len(sample_count) != 4 or unpack("<I", sample_count)[0] != frames:
+                    return False
+                fact_offset = data_offset
+            elif name == b"data":
+                if (not format_checked or fact_offset is None or next_chunk != end
+                        or length != frames * frame_bytes or not 0 < covered_frames < frames):
+                    return False
+                kept = covered_frames * frame_bytes
+                expected_end = data_offset + kept
+                for position, value in ((4, expected_end - 8), (fact_offset, covered_frames), (chunk_offset + 4, kept)):
+                    stream.seek(position)
+                    if stream.write(pack("<I", value)) != 4:
+                        raise OSError("short scratch WAV header write")
+                stream.flush()
+                if stream.truncate(expected_end) != expected_end:
+                    raise OSError("scratch WAV could not be truncated")
+                return True
+            stream.seek(next_chunk)
+    return False
+
+
 def _normalize(source, directory, start, explicit_end):
     from soundfile import SoundFile, SoundFileError
 
@@ -85,17 +141,26 @@ def _normalize(source, directory, start, explicit_end):
         raise RuntimeError("无法解码音频。请使用未加密的 MP3、FLAC、WAV、M4A、OGG 或有音轨的常见视频文件。")
     try:
         with SoundFile(audio) as data:
-            decoded = data.frames / data.samplerate
-            covered_frames = min(data.frames, round(window * data.samplerate))
-            covered = covered_frames / data.samplerate
-            if covered < MIN_WINDOW:
-                raise ValueError("选段可解码音频不足 2 秒，请调整时间范围。")
-            if covered_frames < data.frames:
-                audio = directory / "analysis-window.wav"
-                with SoundFile(audio, mode="w", samplerate=data.samplerate, channels=data.channels, subtype="FLOAT") as output:
+            frames, samplerate, channels = data.frames, data.samplerate, data.channels
+        decoded = frames / samplerate
+        covered_frames = min(frames, round(window * samplerate))
+        covered = covered_frames / samplerate
+        if covered < MIN_WINDOW:
+            raise ValueError("选段可解码音频不足 2 秒，请调整时间范围。")
+        if covered_frames < frames:
+            trimmed = directory / "analysis-window.wav"
+            if _trim_pcm_float_wave(audio, frames, covered_frames):
+                # The scratch file is consumed by a different process. Verify its new header before publishing the path.
+                with SoundFile(audio) as data:
+                    if (data.frames, data.samplerate, data.channels) != (covered_frames, samplerate, channels):
+                        raise RuntimeError("无法读取解码后的音频。")
+                audio.rename(trimmed)
+            else:
+                with SoundFile(audio) as data, SoundFile(trimmed, mode="w", samplerate=samplerate, channels=channels, subtype="FLOAT") as output:
                     for block in data.blocks(blocksize=65536, frames=covered_frames, dtype="float32"):
                         output.write(block)
-    except SoundFileError:
+            audio = trimmed
+    except (SoundFileError, OSError):
         raise RuntimeError("无法读取解码后的音频。") from None
     scope = {"start_seconds": round(start, 3), "end_seconds": round(start + covered, 3),
              "duration_seconds": round(covered, 3), "requested_end_seconds": explicit_end,

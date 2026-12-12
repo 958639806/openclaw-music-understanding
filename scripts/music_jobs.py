@@ -192,16 +192,16 @@ def worker_lock(directory):
 
 def wake_worker(directory, db):
     if db.execute("SELECT 1 FROM jobs WHERE state IN ('queued', 'running') LIMIT 1").fetchone() is None:
-        return
+        return False
     with worker_lock(directory) as lock:
         if lock is None:
-            return
+            return True
         # A previous submit may have launched Python but it has yet to take the lock.
         with transaction(db):
             now = time.monotonic()
             previous = db.execute("SELECT time FROM worker_wake WHERE id = 1").fetchone()
             if previous is not None and 0 <= now - previous["time"] < WAKE_RETRY_INTERVAL:
-                return
+                return True
             options = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
                        if os.name == "nt" else {"start_new_session": True})
             try:
@@ -210,8 +210,9 @@ def wake_worker(directory, db):
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, **options)
             except OSError:
                 # The request is already durable. A later status or notification poll retries the wake.
-                return
+                return True
             db.execute("INSERT OR REPLACE INTO worker_wake VALUES (1, ?)", (now,))
+    return True
 
 
 def submit(directory, db, payload):
@@ -267,12 +268,22 @@ def status(directory, db, payload):
 
 
 def notifications(directory, db, payload):
-    if payload:
+    check_fields = set(payload)
+    after = payload.get("after")
+    if check_fields and (check_fields != {"after"} or not isinstance(after, str)
+                         or not re.fullmatch(r"[0-9a-f]{32}", after)):
         raise RequestError("invalid_request", "通知查询参数无效。")
-    wake_worker(directory, db)
-    rows = db.execute("SELECT job_id, route FROM jobs WHERE route IS NOT NULL AND delivery = 'pending' "
-                      "AND state IN ('finished', 'failed') ORDER BY finished_at, created_at LIMIT 8")
-    return {"ok": True, "jobs": [{"job_id": row["job_id"], "route": json.loads(row["route"])} for row in rows]}
+    active = wake_worker(directory, db)
+    floor = db.execute("SELECT finished_at, created_at, job_id FROM jobs WHERE job_id = ?", (after,)).fetchone() if after else None
+    query = ("SELECT job_id, route FROM jobs WHERE route IS NOT NULL AND delivery = 'pending' "
+             "AND state IN ('finished', 'failed') AND finished_at IS NOT NULL ")
+    args = ()
+    if floor is not None and floor["finished_at"] is not None:
+        query += "AND (finished_at, created_at, job_id) > (?, ?, ?) "
+        args = tuple(floor)
+    rows = db.execute(query + "ORDER BY finished_at, created_at, job_id LIMIT 9", args).fetchall()
+    return {"ok": True, "active": active, "next_after": rows[7]["job_id"] if len(rows) > 8 else None,
+            "jobs": [{"job_id": row["job_id"], "route": json.loads(row["route"])} for row in rows[:8]]}
 
 
 def expire_results(db):
@@ -336,6 +347,9 @@ def sanitize_report(report, recording):
     if report.get("ok") is True and all(isinstance(report.get(key), dict) for key in ("source", "scope", "evidence")):
         source = {key: report["source"][key] for key in ("type", "title", "artist", "song_id", "preview",
                                                          "source_duration_seconds") if key in report["source"]}
+        acquisition = report["source"].get("acquisition")
+        if source.get("type") == "netease" and acquisition in ("local_cache", "bridge_relay", "netease_cdn"):
+            source["acquisition"] = acquisition
         if "file" not in recording and "title" in recording:
             source.setdefault("title", recording["title"])
             source.setdefault("artist", recording.get("artist"))
@@ -388,7 +402,7 @@ def stop_analysis(process):
     process.wait()
 
 
-def analyze_recording(recording, timeout):
+def analyze_recording(recording, timeout, directory):
     if timeout <= 0:
         return {"ok": False, "error": "音乐分析已超时。请缩短选段后重试。"}
     kind = next(iter(SOURCE_FIELDS.intersection(recording)))
@@ -400,7 +414,11 @@ def analyze_recording(recording, timeout):
     options = ({"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
                if os.name == "nt" else {"start_new_session": True})
     try:
-        with tempfile.TemporaryDirectory(prefix="openclaw-music-job-") as scratch, tempfile.TemporaryFile() as report:
+        # Use the job store's volume for downloaded recordings and decoded audio.
+        with (
+            tempfile.TemporaryDirectory(prefix="openclaw-music-job-", dir=directory) as scratch,
+            tempfile.TemporaryFile(dir=scratch) as report,
+        ):
             env = {**os.environ, "TMPDIR": scratch, "TEMP": scratch, "TMP": scratch, "PYTHONUTF8": "1"}
             with subprocess.Popen(command, cwd=SCRIPT.parent, env=env, stdin=subprocess.DEVNULL,
                                   stdout=report, stderr=subprocess.DEVNULL, close_fds=True, **options) as process:
@@ -420,7 +438,17 @@ def analyze_recording(recording, timeout):
     return {"ok": False, "error": ANALYSIS_ERROR}
 
 
-def run_locked(db, lock):
+def signal_delivery(lock):
+    # Change only the timestamp on the worker's already locked descriptor.
+    # Neither the event nor the timestamp authorizes a send.
+    try:
+        if os.utime in os.supports_fd:
+            os.utime(lock.fileno(), None)
+    except (OSError, ValueError, NotImplementedError):
+        pass  # the existing bounded sweep is the fallback
+
+
+def run_locked(directory, db, lock):
     with transaction(db):
         db.execute("DELETE FROM worker_wake")
         db.execute("UPDATE jobs SET state = 'failed', finished_at = ?, error = ? WHERE state = 'running'",
@@ -437,11 +465,12 @@ def run_locked(db, lock):
             db.execute("UPDATE jobs SET state = 'running' WHERE job_id = ?", (row["job_id"],))
         deadline = time.monotonic() + JOB_TIMEOUT
         request = json.loads(row["request"])
-        recordings = [analyze_recording(source, min(RECORDING_TIMEOUT, deadline - time.monotonic()))
+        recordings = [analyze_recording(source, min(RECORDING_TIMEOUT, deadline - time.monotonic()), directory)
                       for source in request["sources"]]
         state = "finished" if any(recording["ok"] for recording in recordings) else "failed"
         db.execute("UPDATE jobs SET state = ?, finished_at = ?, result = ? WHERE job_id = ?",
                    (state, time.time(), encode({"recordings": recordings}), row["job_id"]))
+        signal_delivery(lock)
 
 
 def run(directory, db):
@@ -449,7 +478,7 @@ def run(directory, db):
     for _ in range(15):
         with worker_lock(directory) as lock:
             if lock is not None:
-                run_locked(db, lock)
+                run_locked(directory, db, lock)
                 return
         time.sleep(0.1)
 

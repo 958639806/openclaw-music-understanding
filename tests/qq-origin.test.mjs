@@ -61,9 +61,9 @@ test("a lost acknowledgement uses one claimed send and retains an uncertain outc
       return {};
     } };
   } } } } };
-  const outcome = await qq.deliver(api, original, "music review", async () => { claims++; return true; });
+  const outcome = await qq.deliver(api, original, async () => { claims++; return "music review"; });
   assert.equal(outcome.state, "uncertain");
   assert.equal(claims, 1); assert.equal(sends, 1);
-  await qq.deliver(api, original, "music review", async () => false);
+  await qq.deliver(api, original, async () => undefined);
   assert.equal(sends, 1);
 });

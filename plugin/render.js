@@ -42,6 +42,8 @@ function failureText(recording, limit) {
 
 function analyzeIntent(question = "") {
   return {
+    taste: /好听|难听|耐听|听感|喜[不]?喜欢|喜欢吗|怎么样|如何评价|好不好|主观/iu.test(question),
+    measured: /bpm|lufs|dbfs|分贝|多少拍|几拍|什么调|多长|多久|时长|(?:测量|测一下)/iu.test(question),
     beat: /节奏|拍速|拍点|拍子|快慢|多少拍|bpm|速度|几拍|快吗|慢吗|哪版更[快慢]/iu.test(question),
     chord: /和弦|和声进行/iu.test(question),
     key: /调性|调式|什么调|什么[大小]调|[大小]调|移调|升调|降调/iu.test(question),
@@ -171,7 +173,38 @@ function chordReading(evidence) {
   return `根音候选包括 ${[...new Set(roots)].slice(0, 5).join("、")}，仅凭这段混音很难确定完整和弦。`;
 }
 
-function successText(recording, intent) {
+function listeningImpression(evidence, scope, tempo, energyRows, activityRows) {
+  if (!scope) return "这次缺少足够的音频信息，我还拿不准它的听感。";
+  if (scope.end - scope.start < 8) return "这段太短，我还拿不准它的整体听感。";
+  const level = strongestChange(energyRows, row => row.mean_dbfs, 4);
+  const rhythm = strongestChange(activityRows, row => row.onset_rate, 0.8);
+  const loudness = evidence.summary?.loudness;
+  if (loudness?.clipped === true) {
+    return "我对这版的音质有点保留。这段有疑似削波，响起来时可能会有毛刺感。";
+  }
+  const levels = energyRows.map(row => row.mean_dbfs).filter(Number.isFinite);
+  const onsets = activityRows.map(row => row.onset_rate);
+  if (loudness?.lufs >= -9 && levels.length >= 2 && Math.max(...levels) - Math.min(...levels) < 4 &&
+      onsets.length >= 2 && onsets.every(rate => rate >= 4.5)) {
+    return "我觉得这段不太耐听。声音偏满，节奏又很密，少了点呼吸感。";
+  }
+  if (rhythm) {
+    const reason = rhythm.delta > 0 ? "节奏密起来以后，有一股往前推的劲儿" : "节奏松下来时，给耳朵留了点空间";
+    return `我觉得这段挺好听。${reason}。`;
+  }
+  if (level) {
+    const reason = level.delta > 0 ? "声音从轻到重，有个挺鲜明的抬升" : "声音从饱满处收下来，有一点留白";
+    return `我觉得这段挺好听。${reason}。`;
+  }
+  const onset = evidence.activity?.summary?.onset_rate_per_sec;
+  if (tempo.text && Number.isFinite(onset) && onset >= 1) {
+    const reason = onset >= 4.5 ? "节奏紧凑，有推进感" : onset <= 2.5 ? "节奏挺松弛，听着不急" : "节奏有一点往前推的感觉";
+    return `就这段来说，我觉得挺顺耳。${reason}。`;
+  }
+  return "这段暂时听不出足够清楚的节奏或起伏，我还拿不准它合不合我口味。";
+}
+
+function successText(recording, intent, subjective) {
   const evidence = recording.evidence ?? {};
   const scope = getScope(recording);
   const duration = scope ? scope.end - scope.start : 0;
@@ -180,8 +213,8 @@ function successText(recording, intent) {
   const loudness = evidence.summary?.loudness;
   const lufs = loudness?.lufs;
   const level = loudness?.rms_dbfs;
-  const energy = energyReading(usableRows(evidence.timeline?.energy, scope), scope);
-  const activity = activityReading(usableRows(evidence.activity?.timeline, scope), scope, evidence.activity, intent);
+  const energyRows = usableRows(evidence.timeline?.energy, scope);
+  const activityRows = usableRows(evidence.activity?.timeline, scope);
   const points = [];
   if (intent.beat) points.push(tempo.text);
   if (intent.key) points.push(key);
@@ -189,10 +222,16 @@ function successText(recording, intent) {
   if (intent.volume && Number.isFinite(lufs)) points.push(`这段的整体响度约 ${lufs.toFixed(1)} LUFS。`);
   else if (intent.volume && Number.isFinite(level)) points.push(`这段的平均信号电平约 ${level.toFixed(1)} dBFS。`);
   if (intent.volume && loudness?.clipped === true) points.push("这份录音里检测到疑似削波的波形。");
-  if (intent.bass || intent.tone || intent.beat) points.push(activity, energy);
-  else points.push(energy, activity);
-  if (!intent.beat) points.push(tempo.text);
-  if (!intent.key) points.push(key);
+  if (subjective) {
+    points.unshift(listeningImpression(evidence, scope, tempo, energyRows, activityRows));
+  } else {
+    const energy = energyReading(energyRows, scope);
+    const activity = activityReading(activityRows, scope, evidence.activity, intent);
+    if (intent.bass || intent.tone || intent.beat) points.push(activity, energy);
+    else points.push(energy, activity);
+    if (!intent.beat) points.push(tempo.text);
+    if (!intent.key) points.push(key);
+  }
   const evidenceText = points.filter(Boolean).slice(0, 3).join("") || "这段暂时没有足够稳定的节奏或音色变化可供点评。";
   const extent = scope ? `分析范围 ${timeLabel(scope.start)}–${timeLabel(scope.end)}。` : "分析范围未记录。";
   const limit = recording.scope?.window_limit_reached ? "这次覆盖到单次 5 分钟上限。"
@@ -232,7 +271,9 @@ export function renderJob(job) {
   const recordings = job?.result?.recordings;
   if (!Array.isArray(recordings) || !recordings.length) return failureText(job, MAX_REPLY_LENGTH);
   const intent = analyzeIntent(job.question);
-  const results = recordings.map((recording) => recording?.ok === true ? successText(recording, intent) : null);
+  const { taste, measured, ...topics } = intent;
+  const subjective = recordings.length === 1 && !measured && (taste || !Object.values(topics).some(Boolean));
+  const results = recordings.map((recording) => recording?.ok === true ? successText(recording, intent, subjective) : null);
   const comparison = comparisonText(results, intent);
   const limits = [];
   if (results.some(Boolean)) {

@@ -34,6 +34,29 @@ def is_netease_url(value):
         return False
 
 
+def _route_id(route):
+    match = re.fullmatch(r"/(?:m/)?song(?:/([1-9][0-9]{0,15}))?/?", route.path)
+    if not match:
+        return None
+    ids = parse_qs(route.query, keep_blank_values=True).get("id", [])
+    song = match[1] or (ids[0] if ids else None)
+    if song and re.fullmatch(r"[1-9][0-9]{0,15}", song) and (not ids or ids == [song]):
+        return song
+    return None
+
+
+def _song_link_id(url):
+    if not url.fragment.startswith("/"):
+        return _route_id(url)
+    if url.fragment.startswith("//"):
+        return None
+    song = _route_id(urlsplit(url.fragment))
+    if url.path in {"", "/"}:
+        outer_ids = parse_qs(url.query, keep_blank_values=True).get("id", [])
+        return song if not outer_ids or outer_ids == [song] else None
+    return song if _route_id(url) == song else None
+
+
 def song_id(value, opener):
     if re.fullmatch(r"[1-9][0-9]{0,15}", value):
         return value
@@ -42,14 +65,13 @@ def song_id(value, opener):
             url = urlsplit(value)
         except ValueError:
             break
-        if url.netloc not in SONG_HOSTS | SHORT_HOSTS or url.scheme not in {"http", "https"}:
+        if (url.netloc.lower() not in SONG_HOSTS | SHORT_HOSTS or url.scheme not in {"http", "https"}
+                or any(ord(char) <= 32 or char == "\\" for char in value)):
             break
         if url.hostname in SONG_HOSTS:
-            route = urlsplit(url.fragment) if url.fragment.startswith("/") else url
-            if route.path in {"/song", "/m/song"}:
-                ids = parse_qs(route.query).get("id", [])
-                if len(ids) == 1 and re.fullmatch(r"[1-9][0-9]{0,15}", ids[0]):
-                    return ids[0]
+            song = _song_link_id(url)
+            if song:
+                return song
             break
         try:
             with opener.open(Request(url._replace(scheme="https").geturl()), timeout=8):
@@ -59,7 +81,10 @@ def song_id(value, opener):
                 location = exc.headers.get("Location")
                 if not location or exc.code not in {301, 302, 303, 307, 308}:
                     break
-            value = urljoin(value, location)
+            try:
+                value = urljoin(value, location)
+            except ValueError:
+                break
         except (HTTPException, OSError, ValueError):
             break
     raise NetEaseError("短链未解析出网易云单曲。请提供单曲链接或数字 ID。")
@@ -143,6 +168,9 @@ def _read_grant(opener, base, song, token):
             grant["format"] not in FORMATS or
             type(grant.get("bytes")) is not int or not 0 < grant["bytes"] <= MAX_BYTES):
         raise NetEaseError("桥接服务未提供符合分析范围的完整网易云音频。")
+    for key in ("id", "song_id", "songId"):
+        if key in grant and str(grant[key]) != song:
+            raise NetEaseError("桥接服务返回的歌曲 ID 与请求不一致。")
     return grant
 
 
@@ -176,7 +204,7 @@ def _download(opener, base, grant, directory):
                 raise NetEaseError("网易云音频下载不完整。")
     except (HTTPException, OSError, ValueError):
         raise NetEaseError("网易云音频传输失败。可稍后重试或上传音频。") from None
-    return dest, "netease_relay" if relay else "netease_cdn"
+    return dest, "bridge_relay" if relay else "netease_cdn"
 
 
 def acquire_netease(source: str, directory: Path) -> tuple[Path, dict]:
@@ -186,14 +214,14 @@ def acquire_netease(source: str, directory: Path) -> tuple[Path, dict]:
     cache = Path(cache_dir).expanduser() / song if cache_dir else None
     audio = _verified_cache(cache, song) if cache else None
     if audio:
-        acquisition = "netease_cache"
+        acquisition = "local_cache"
     else:
         base = _bridge_base()
         grant = _read_grant(opener, base, song, _token())
         audio, acquisition = _download(opener, base, grant, directory)
     metadata = {"type": "netease", "acquisition": acquisition, "song_id": song, "preview": False,
                 "canonical_url": f"https://music.163.com/song?id={song}"}
-    if acquisition == "netease_cache":
+    if acquisition == "local_cache":
         try:
             title = cache / "title.txt"
             if title.is_file() and not title.is_symlink():
